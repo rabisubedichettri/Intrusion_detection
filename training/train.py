@@ -198,11 +198,12 @@ def main():
     os.makedirs(config.TRAINING_DIR, exist_ok=True)
     print(f"Device : {config.DEVICE}")
 
+    # Single checkpoint file — full training state + best model weights
+    last_ckpt = os.path.join(config.TRAINING_DIR, "last_epoch.pth")
+
     # ── Check for existing run ────────────────────────────────────────────────
     start_epoch, best_val_acc, best_epoch = load_run_state()
-    best_ckpt = os.path.join(config.TRAINING_DIR, "best_model.pth")
-
-    is_resume = start_epoch > 0 and os.path.exists(best_ckpt)
+    is_resume = os.path.exists(last_ckpt)
 
     if start_epoch >= config.NUM_EPOCHS:
         print(f"All {config.NUM_EPOCHS} epochs already complete. "
@@ -227,7 +228,7 @@ def main():
         num_workers=config.NUM_WORKERS, pin_memory=True,
     )
 
-    # ── Config snapshot (written once to JSON) ────────────────────────────────
+    # ── Config snapshot (written once to JSON on fresh run) ───────────────────
     cfg_snapshot = {
         "data_path":       config.DATA_PATH,
         "num_classes":     config.NUM_CLASSES,
@@ -249,24 +250,34 @@ def main():
         "pretrained":      config.PRETRAINED,
     }
 
-    # ── Model + optimiser ─────────────────────────────────────────────────────
+    # ── Model + optimiser + scheduler ─────────────────────────────────────────
     if is_resume:
-        print(f"\nResuming from epoch {start_epoch + 1}  "
-              f"(best val_acc={best_val_acc:.2f}% at epoch {best_epoch})")
+        # Load last_epoch.pth — exact state from the last completed epoch
+        last = torch.load(last_ckpt, map_location=config.DEVICE)
+        num_classes  = last["num_classes"]          # use saved num_classes
+        start_epoch  = last["epoch"] + 1            # next epoch to run
+        best_val_acc = last["best_val_acc"]
+        best_epoch   = last["best_epoch"]
+
+        print(f"\nResuming from epoch {start_epoch + 1}/{config.NUM_EPOCHS}")
+        print(f"  Optimizer LR  : {last['optimizer_state_dict']['param_groups'][0]['lr']:.2e}")
+        print(f"  Best so far   : val_acc={best_val_acc:.2f}%  (epoch {best_epoch})")
+
         model = TrainModel(num_classes=num_classes, pretrained=False).to(config.DEVICE)
-        ckpt  = torch.load(best_ckpt, map_location=config.DEVICE)
         core  = model.module if isinstance(model, nn.DataParallel) else model
-        core.load_state_dict(ckpt["model_state_dict"])
+        core.load_state_dict(last["model_state_dict"])
+
         optimizer = torch.optim.SGD(
             model.parameters(), lr=config.LEARNING_RATE,
             momentum=config.MOMENTUM, weight_decay=config.WEIGHT_DECAY,
         )
-        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        optimizer.load_state_dict(last["optimizer_state_dict"])
+
         scheduler = build_scheduler(optimizer, config.WARMUP_EPOCHS, config.NUM_EPOCHS)
-        # fast-forward scheduler to where we left off
-        for _ in range(start_epoch):
-            scheduler.step()
+        scheduler.load_state_dict(last["scheduler_state_dict"])
+
         mark_resume(start_epoch, best_val_acc)
+
     else:
         print(f"\nFresh run — epoch 1 uses ImageNet pretrained backbone")
         model = TrainModel(num_classes=num_classes,
@@ -282,8 +293,9 @@ def main():
         model = nn.DataParallel(model)
         print(f"Using {torch.cuda.device_count()} GPUs")
 
-    criterion = nn.CrossEntropyLoss(label_smoothing=config.LABEL_SMOOTHING)
-
+    criterion           = nn.CrossEntropyLoss(label_smoothing=config.LABEL_SMOOTHING)
+    core                = model.module if isinstance(model, nn.DataParallel) else model
+    best_model_weights  = core.state_dict()   # initialised to starting weights
     print(f"  Result file → {_result_path()}\n")
 
     # ── Training loop ─────────────────────────────────────────────────────────
@@ -291,12 +303,13 @@ def main():
         print(f"Epoch {epoch+1}/{config.NUM_EPOCHS}  "
               f"lr={optimizer.param_groups[0]['lr']:.2e}")
 
-        # Epoch 2+ : load best model weights (optimizer/scheduler continue)
-        if epoch > 0 and os.path.exists(best_ckpt):
-            ckpt = torch.load(best_ckpt, map_location=config.DEVICE)
+        # Epoch 2+ : swap in best model weights stored inside last_epoch.pth
+        # Optimizer and scheduler keep their continuous state (LR, momentum)
+        if epoch > 0 and os.path.exists(last_ckpt):
+            last = torch.load(last_ckpt, map_location=config.DEVICE)
             core = model.module if isinstance(model, nn.DataParallel) else model
-            core.load_state_dict(ckpt["model_state_dict"])
-            print(f"  ↩  Loaded best weights  (val_acc={ckpt['val_acc']:.2f}%)")
+            core.load_state_dict(last["best_model_state_dict"])
+            print(f"  ↩  Best weights loaded  (val_acc={last['best_val_acc']:.2f}%)")
 
         train_loss, train_acc = train_epoch(
             model, train_loader, criterion, optimizer, config.DEVICE, epoch
@@ -313,20 +326,29 @@ def main():
 
         is_best = val_acc > best_val_acc
         if is_best:
-            best_val_acc = val_acc
-            best_epoch   = epoch + 1
-            core = model.module if isinstance(model, nn.DataParallel) else model
-            torch.save({
-                "epoch":               epoch,
-                "model_state_dict":    core.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "scheduler_state_dict": scheduler.state_dict(),
-                "val_acc":             val_acc,
-                "num_classes":         num_classes,
-            }, best_ckpt)
-            print(f"  ✅ Best model saved  (val_acc={val_acc:.2f}%)\n")
+            best_val_acc       = val_acc
+            best_epoch         = epoch + 1
+            best_model_weights = (model.module if isinstance(model, nn.DataParallel)
+                                  else model).state_dict()
+            print(f"  ✅ New best  (val_acc={val_acc:.2f}%)\n")
         else:
             print(f"  ↘  No improvement  (best={best_val_acc:.2f}% @ epoch {best_epoch})\n")
+
+        # Single file: best model weights + full training state for resume
+        core = model.module if isinstance(model, nn.DataParallel) else model
+        torch.save({
+            # ── for resume ────────────────────────────────────────────────
+            "epoch":                epoch,        # last completed epoch index
+            "model_state_dict":     core.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "num_classes":          num_classes,
+            # ── best tracking ─────────────────────────────────────────────
+            "best_model_state_dict": best_model_weights,
+            "best_val_acc":          best_val_acc,
+            "best_epoch":            best_epoch,
+            "val_acc":               val_acc,     # current epoch val_acc
+        }, last_ckpt)
 
         log_epoch(
             epoch_record={
@@ -343,21 +365,20 @@ def main():
             best_record={
                 "epoch":      best_epoch,
                 "val_acc":    round(best_val_acc, 4),
-                "checkpoint": best_ckpt,
+                "checkpoint": last_ckpt,
             },
         )
 
         if (epoch + 1) % config.CHECKPOINT_EVERY == 0:
             ckpt_path = os.path.join(config.TRAINING_DIR,
                                      f"checkpoint_epoch_{epoch+1}.pth")
-            core = model.module if isinstance(model, nn.DataParallel) else model
             torch.save({"epoch": epoch, "model_state_dict": core.state_dict(),
                         "val_acc": val_acc}, ckpt_path)
             print(f"  💾 Checkpoint → {ckpt_path}\n")
 
     print(f"{'='*60}")
     print(f"Training complete — best val acc: {best_val_acc:.2f}%  (epoch {best_epoch})")
-    print(f"Best model  → {best_ckpt}")
+    print(f"Checkpoint  → {last_ckpt}")
     print(f"Results     → {_result_path()}")
     print(f"{'='*60}")
 

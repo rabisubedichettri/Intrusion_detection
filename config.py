@@ -9,7 +9,7 @@ import torch
 
 LFW_ROOT        = "/content/lfw/lfw"
 ANN_PATH        = "/content/lfw/lfw/lfw_ann.txt"
-CHECKPOINT_PATH = "/content/best_model.pth"
+CHECKPOINT_PATH = "training/last_epoch.pth"
 
 RESULTS_DIR  = "results"
 TRAINING_DIR = "training"
@@ -20,7 +20,7 @@ INFERENCE_DIR = "inference"
 DATA_PATH   = r"D:\face_recognition\processed_dataset\casia_webface"   # CASIA-WebFace root (identity sub-dirs)
 NUM_CLASSES = 10575                     # number of CASIA identities
 TRAIN_SPLIT = 0.1                      # fraction used for training (stratified by identity)
-VAL_SIZE    = 4000                      # cap validation images for speed
+VAL_SIZE    = None                      # None = use all 25% val images (no cap)
 TEST_SIZE   = 4000                      # cap test images for speed
 SEED        = 42                        # global RNG seed
 

@@ -8,7 +8,8 @@ from torchvision import transforms
 from torchvision.transforms import RandomErasing
 from sklearn.model_selection import train_test_split
 
-from config import IMG_SIZE, TRAIN_SPLIT, VAL_SIZE, SEED
+import config as _cfg
+from config import IMG_SIZE, TRAIN_SPLIT, SEED
 
 
 def _set_seed(seed=SEED):
@@ -60,12 +61,13 @@ def split_dataset(data_path, train_split=TRAIN_SPLIT, seed=SEED):
         random_state=seed,
     )
 
-    # cap val size for speed — full 10% of CASIA is ~50k images
-    if VAL_SIZE and len(val_data) > VAL_SIZE:
-        val_data = val_data[:VAL_SIZE]
+    val_size = _cfg.VAL_SIZE   # read at call time so CLI overrides apply
+    if val_size and len(val_data) > val_size:
+        val_data = val_data[:val_size]
 
     print(f"\n  Train : {len(train_data):>7,} images  (all {num_classes} identities)")
-    print(f"  Val   : {len(val_data):>7,} images  (capped at {VAL_SIZE})")
+    cap_note = f"capped at {val_size}" if val_size else "full 25% — no cap"
+    print(f"  Val   : {len(val_data):>7,} images  ({cap_note})")
 
     return train_data, val_data, num_classes
 
